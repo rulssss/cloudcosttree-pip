@@ -14,7 +14,9 @@ pip install cloudcosttree
 
 The first `cloudcosttree` invocation downloads the matching platform binary
 (and the bundled price catalog) into `~/.cloudcosttree/` — the same
-directory `install.sh`/Homebrew installs already use. No AWS account or
+directory `install.sh`/Homebrew installs already use. A price catalog
+already there that is newer than the release's (the CLI refreshes it on its
+own) is kept. No AWS account or
 credentials needed for a plain `analyze`/`tree`/`diff` run.
 
 ## Upgrading

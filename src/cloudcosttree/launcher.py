@@ -11,12 +11,15 @@ ordinary pip upgrade semantics instead of a bespoke self-updater.
 from __future__ import annotations
 
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from . import __version__
 
@@ -92,17 +95,75 @@ def _ensure_binary() -> Path:
     if platform.system() != "Windows":
         binary.chmod(binary.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
-    prices = _home_dir() / "prices.json"
+    _install_release_catalog(_home_dir() / "prices.json")
+    return binary
+
+
+def _install_release_catalog(prices: Path) -> None:
+    """Downloads this release's prices.json next to the local one and
+    keeps whichever is newer. The CLI refreshes ~/.cloudcosttree/prices.json
+    on its own (and `cloudcosttree update-prices` does too), so the copy
+    there is often newer than the one the release shipped with: writing the
+    release's over it would roll prices back."""
+    tmp = prices.with_name(prices.name + ".release")
     try:
-        _download(f"https://github.com/{RELEASES_REPO}/releases/download/v{__version__}/prices.json", prices)
+        _download(f"https://github.com/{RELEASES_REPO}/releases/download/v{__version__}/prices.json", tmp)
     except RuntimeError as err:
         # Non-fatal: DefaultPricesPath() will fall back to whatever
         # `cloudcosttree update-prices` (network, no AWS account needed)
         # or a --prices flag supplies instead -- same soft-degrade the CLI
         # itself already applies to every other missing-data case.
         print(f"cloudcosttree: warning: {err}", file=sys.stderr)
+        return
+    if _catalog_is_newer(prices, tmp):
+        tmp.unlink(missing_ok=True)
+        return
+    tmp.replace(prices)
 
-    return binary
+
+# The catalog writer puts "metadata" first, so its freshness marker is in
+# the first bytes of the (multi-megabyte) file: read only those, like the
+# CLI's own catalogUpdatedAt (pkg/cost/catalog.go).
+_METADATA_PREFIX_BYTES = 64 * 1024
+_LAST_UPDATED = re.compile(r'"last_updated"\s*:\s*"([^"]+)"')
+_UPDATED = re.compile(r'"updated"\s*:\s*"(\d{4}-\d{2}-\d{2})"')
+
+
+def _catalog_updated_at(path: Path) -> Optional[datetime]:
+    """The catalog's freshness marker (metadata.last_updated, RFC 3339;
+    else the date-only metadata.updated, as the CLI's CatalogUpdatedTime
+    reads it), or None when the file is missing or has neither."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_METADATA_PREFIX_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    m = _LAST_UPDATED.search(head)
+    if m:
+        try:
+            # fromisoformat only takes "Z" from Python 3.11 on.
+            t = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+            return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    m = _UPDATED.search(head)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def _catalog_is_newer(a: Path, b: Path) -> bool:
+    """Whether catalog a should be kept over b: a has a readable freshness
+    marker and b's is older or the same, or b has none. A missing or
+    unreadable a never wins."""
+    ta = _catalog_updated_at(a)
+    if ta is None:
+        return False
+    tb = _catalog_updated_at(b)
+    return tb is None or ta >= tb
 
 
 def main() -> None:
